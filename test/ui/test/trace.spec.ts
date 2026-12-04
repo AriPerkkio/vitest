@@ -99,6 +99,10 @@ test.describe('ui', () => {
   test('aria snapshot', async ({ page }) => {
     await testAriaSnapshot(page)
   })
+
+  test('playback', async ({ page }) => {
+    await testPlayback(page)
+  })
 })
 
 test.describe('html reporter', () => {
@@ -598,6 +602,62 @@ async function testNested(page: Page) {
       'Sibling mark',
       'test finished',
     ])
+}
+
+async function testPlayback(page: Page) {
+  await openExplorerItem(page, 'nested')
+
+  const traceView = page.getByTestId('trace-view')
+  const traceSteps = traceView.getByTestId('trace-step')
+  const toggle = traceView.getByTestId('trace-playback-toggle')
+  const cursor = traceView.getByTestId('trace-playback-cursor')
+  const speed = traceView.getByRole('slider', { name: 'Playback speed' })
+  await expect(traceSteps).toHaveCount(7)
+  await expect(traceSteps.nth(0)).toHaveAttribute('aria-selected', 'true')
+  await expect(traceView.getByTestId('trace-playback-speed')).toHaveText('1x')
+  await expect(cursor).toBeHidden()
+
+  // the cursor moves onto the clicked button before the click step is shown
+  await toggle.click()
+  await expect(toggle).toHaveText('Pause')
+  await expect(cursor).toBeVisible()
+  await expect(traceSteps.nth(3)).toHaveAttribute('aria-selected', 'true')
+  const leafBox = (await traceView
+    .frameLocator('iframe')
+    .getByRole('button', { name: 'Leaf' })
+    .boundingBox())!
+  await expect
+    .poll(async () => {
+      const box = (await cursor.boundingBox())!
+      return [Math.round(box.x), Math.round(box.y)]
+    })
+    .toEqual([
+      Math.round(leafBox.x + leafBox.width / 2),
+      Math.round(leafBox.y + leafBox.height / 2),
+    ])
+  await expect(traceSteps.nth(4)).toHaveAttribute('aria-selected', 'true')
+
+  // pause keeps the current step
+  await toggle.click()
+  await expect(toggle).toHaveText('Play')
+  await expect(cursor).toBeHidden()
+  await expect(traceSteps.nth(4)).toHaveAttribute('aria-selected', 'true')
+
+  // resume faster and play until the last step
+  await speed.fill('4')
+  await expect(traceView.getByTestId('trace-playback-speed')).toHaveText('4x')
+  await toggle.click()
+  await expect(traceSteps.nth(6)).toHaveAttribute('aria-selected', 'true')
+  await expect(toggle).toHaveText('Play')
+  await expect(cursor).toBeHidden()
+
+  // playing from the last step restarts, and selecting a step stops it
+  await toggle.click()
+  await expect(traceSteps.nth(0)).toHaveAttribute('aria-selected', 'true')
+  await expect(toggle).toHaveText('Pause')
+  await traceSteps.nth(2).click()
+  await expect(toggle).toHaveText('Play')
+  await expect(traceSteps.nth(2)).toHaveAttribute('aria-selected', 'true')
 }
 
 async function testPersistsSelectionInURL(page: Page) {

@@ -1,16 +1,22 @@
 <script setup lang="ts">
-import type { NormalizedBrowserTraceData, NormalizedBrowserTraceEntry } from '@vitest/utils/trace'
+import type {
+  BrowserTraceSnapshot,
+  NormalizedBrowserTraceData,
+  NormalizedBrowserTraceEntry,
+} from '@vitest/utils/trace'
 import type { SplitpanesResizedPayload } from 'splitpanes'
 import type { TraceSelection } from '~/composables/trace-view'
 import { createCache, createMirror, rebuild } from 'rrweb-snapshot'
 import { Pane, Splitpanes } from 'splitpanes'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { openLocation } from '~/composables/location'
 import { traceViewSplitSizes } from '~/composables/navigation'
 import {
   getTraceEntryClass,
   selectActiveTraceStep,
   showTraceSelectorHighlight,
+  TRACE_PLAYBACK_SPEEDS,
+  tracePlaybackSpeed,
   useTraceSnapshotViewMode,
   useTraceZoom,
 } from '~/composables/trace-view'
@@ -43,6 +49,7 @@ const scaledViewportStyle = computed(() =>
 )
 
 function onSelectStep(index: number) {
+  stopPlayback()
   selectActiveTraceStep(index)
   const step = entries.value[index]
   if (step?.location) {
@@ -97,36 +104,8 @@ watch(
         return
       }
     }
-    const { serialized, selectorIds, viewport, scroll, pseudoClassIds } = step.snapshot
-    iframe.style.width = `${viewport.width}px`
-    iframe.style.height = `${viewport.height}px`
-    // Rebuild snapshot into iframe contentDocument — pattern from rrweb replayer:
-    // https://github.com/rrweb-io/rrweb/blob/master/packages/rrweb/src/replay/index.ts
-    // Unlike Playwright which serves snapshots via HTTP, this is fully client-side
-    // but external resources (images, stylesheets) won't load without a server.
+    const elements = renderTraceSnapshot(iframe, step.snapshot)
     const doc = iframe.contentDocument!
-    const mirror = createMirror()
-    // rrweb >=2.0 hardened the API to force sandbox iframe usage https://github.com/rrweb-io/rrweb/issues/1817. We already ensure the same manually so opt-out the guard by UNSAFE_allowUnprotectedRebuild
-    rebuild(serialized, {
-      doc,
-      cache: createCache(),
-      mirror,
-      UNSAFE_allowUnprotectedRebuild: true,
-    })
-    for (const [className, ids] of Object.entries(pseudoClassIds)) {
-      for (const id of ids) {
-        const el = mirror.getNode(id) as HTMLElement | null
-        if (className === ':popover-open') {
-          el?.showPopover?.()
-        } else if (el?.classList) {
-          el.classList.add(className)
-        }
-      }
-    }
-    iframe.contentWindow!.scrollTo(scroll?.x ?? 0, scroll?.y ?? 0)
-    const elements = (selectorIds ?? [])
-      .map((id) => mirror.getNode(id) as Element | null)
-      .filter((el) => el != null)
     if (elements.length > 0) {
       // Overlay highlight technique adapted from Playwright's highlight.ts:
       // https://github.com/microsoft/playwright/blob/main/packages/injected/src/highlight.ts
@@ -166,6 +145,173 @@ watch(showTraceSelectorHighlight, (show) => {
     overlay.style.display = show ? '' : 'none'
   }
 })
+
+function renderTraceSnapshot(iframe: HTMLIFrameElement, snapshot: BrowserTraceSnapshot) {
+  const { serialized, selectorIds, viewport, scroll, pseudoClassIds } = snapshot
+  iframe.style.width = `${viewport.width}px`
+  iframe.style.height = `${viewport.height}px`
+  // Rebuild snapshot into iframe contentDocument — pattern from rrweb replayer:
+  // https://github.com/rrweb-io/rrweb/blob/master/packages/rrweb/src/replay/index.ts
+  // Unlike Playwright which serves snapshots via HTTP, this is fully client-side
+  // but external resources (images, stylesheets) won't load without a server.
+  const doc = iframe.contentDocument!
+  const mirror = createMirror()
+  // rrweb >=2.0 hardened the API to force sandbox iframe usage https://github.com/rrweb-io/rrweb/issues/1817. We already ensure the same manually so opt-out the guard by UNSAFE_allowUnprotectedRebuild
+  rebuild(serialized, {
+    doc,
+    cache: createCache(),
+    mirror,
+    UNSAFE_allowUnprotectedRebuild: true,
+  })
+  for (const [className, ids] of Object.entries(pseudoClassIds)) {
+    for (const id of ids) {
+      const el = mirror.getNode(id) as HTMLElement | null
+      if (className === ':popover-open') {
+        el?.showPopover?.()
+      } else if (el?.classList) {
+        el.classList.add(className)
+      }
+    }
+  }
+  iframe.contentWindow!.scrollTo(scroll?.x ?? 0, scroll?.y ?? 0)
+  return (selectorIds ?? [])
+    .map((id) => mirror.getNode(id) as Element | null)
+    .filter((el) => el != null)
+}
+
+const playing = ref(false)
+const cursor = reactive({ x: 0, y: 0, visible: false, duration: 0, pressId: 0 })
+const speedIndex = computed({
+  get: () => {
+    const index = TRACE_PLAYBACK_SPEEDS.indexOf(tracePlaybackSpeed.value)
+    return index === -1 ? TRACE_PLAYBACK_SPEEDS.indexOf(1) : index
+  },
+  set: (index) => {
+    tracePlaybackSpeed.value = TRACE_PLAYBACK_SPEEDS[index] ?? 1
+  },
+})
+const speedLabel = computed(() => `${TRACE_PLAYBACK_SPEEDS[speedIndex.value]}x`)
+const CLICK_COUNTS: Record<string, number> = {
+  'vitest:click': 1,
+  'vitest:dblClick': 2,
+  'vitest:tripleClick': 3,
+}
+const STEP_DELAY = 700
+const CLICK_DELAY = 250
+let playbackId = 0
+let measureIframe: HTMLIFrameElement | undefined
+
+function togglePlayback() {
+  if (playing.value) {
+    stopPlayback()
+  } else {
+    void startPlayback()
+  }
+}
+
+function stopPlayback() {
+  playbackId++
+  playing.value = false
+  cursor.visible = false
+  cursor.pressId = 0
+  measureIframe?.remove()
+  measureIframe = undefined
+}
+
+// resolves to false when playback was stopped while waiting
+async function wait(ms: number, id: number) {
+  await new Promise((resolve) => setTimeout(resolve, ms / TRACE_PLAYBACK_SPEEDS[speedIndex.value]))
+  return id === playbackId
+}
+
+function showPlaybackStep(index: number) {
+  selectActiveTraceStep(index)
+  const step = entries.value[index]
+  if (step?.location) {
+    openLocation(props.selection.test, step.location)
+  }
+}
+
+async function startPlayback() {
+  const id = ++playbackId
+  playing.value = true
+  let index = props.selection.selectedStepIndex
+  if (index >= entries.value.length - 1) {
+    index = 0
+    showPlaybackStep(0)
+    if (!(await wait(STEP_DELAY, id))) {
+      return
+    }
+  }
+  while (index < entries.value.length - 1) {
+    const next = entries.value[index + 1]
+    const target = next.kind === 'action' ? measureTarget(next.snapshot) : undefined
+    if (target && !(await moveCursor(target, CLICK_COUNTS[next.name] ?? 0, id))) {
+      return
+    }
+    index++
+    showPlaybackStep(index)
+    if (!(await wait(STEP_DELAY, id))) {
+      return
+    }
+  }
+  stopPlayback()
+}
+
+// Finds where an action happened by rebuilding its snapshot off-screen, so the
+// cursor can reach the element before its snapshot is shown.
+function measureTarget(snapshot: BrowserTraceSnapshot | undefined) {
+  if (!snapshot?.selectorIds?.length || showAriaSnapshot.value) {
+    return
+  }
+  if (!measureIframe) {
+    measureIframe = document.createElement('iframe')
+    measureIframe.setAttribute('sandbox', 'allow-same-origin')
+    measureIframe.setAttribute('aria-hidden', 'true')
+    measureIframe.tabIndex = -1
+    measureIframe.style.cssText =
+      'position: fixed; left: -100000px; top: 0; visibility: hidden; border: none'
+    document.body.append(measureIframe)
+  }
+  const [element] = renderTraceSnapshot(measureIframe, snapshot)
+  if (!element) {
+    return
+  }
+  const rect = element.getBoundingClientRect()
+  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+}
+
+async function moveCursor(target: { x: number; y: number }, clicks: number, id: number) {
+  if (!cursor.visible) {
+    const viewport = selectedStep.value?.snapshot?.viewport
+    Object.assign(cursor, {
+      x: (viewport?.width ?? 0) / 2,
+      y: (viewport?.height ?? 0) / 2,
+      duration: 0,
+      visible: true,
+    })
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  }
+  const distance = Math.hypot(target.x - cursor.x, target.y - cursor.y)
+  const moveDelay = Math.min(400 + distance, 1000)
+  Object.assign(cursor, {
+    ...target,
+    duration: moveDelay / TRACE_PLAYBACK_SPEEDS[speedIndex.value],
+  })
+  if (!(await wait(moveDelay, id))) {
+    return false
+  }
+  for (let i = 0; i < clicks; i++) {
+    cursor.pressId++
+    if (!(await wait(CLICK_DELAY, id))) {
+      return false
+    }
+  }
+  return true
+}
+
+watch(() => props.trace, stopPlayback)
+onBeforeUnmount(stopPlayback)
 
 function getStepButtonClass(step: NormalizedBrowserTraceEntry, index: number) {
   const selected = props.selection.selectedStepIndex === index
@@ -219,9 +365,34 @@ function onSplitpanesResized({ panes }: SplitpanesResizedPayload) {
 
 <template>
   <Splitpanes class="h-full min-h-0" @resized="onSplitpanesResized">
-    <Pane :size="traceViewSplitSizes[0]" min-size="20">
+    <Pane :size="traceViewSplitSizes[0]" min-size="20" class="flex flex-col">
+      <div class="flex items-center gap-2 px-4 pt-3 pb-1 text-xs">
+        <button
+          type="button"
+          data-testid="trace-playback-toggle"
+          :disabled="entries.length < 2"
+          class="flex items-center gap-1 rounded border border-base px-2 py-0.5 enabled:hover:bg-active disabled:op40 disabled:cursor-not-allowed"
+          @click="togglePlayback()"
+        >
+          <span :class="playing ? 'i-carbon:pause-filled' : 'i-carbon:play-filled-alt'" />
+          <span>{{ playing ? 'Pause' : 'Play' }}</span>
+        </button>
+        <input
+          v-model.number="speedIndex"
+          type="range"
+          min="0"
+          :max="TRACE_PLAYBACK_SPEEDS.length - 1"
+          step="1"
+          aria-label="Playback speed"
+          :aria-valuetext="speedLabel"
+          class="w-20 cursor-pointer"
+        />
+        <span data-testid="trace-playback-speed" class="w-8 tabular-nums op70">{{
+          speedLabel
+        }}</span>
+      </div>
       <div
-        class="h-full min-h-0 p-4 flex flex-col gap-1 overflow-auto"
+        class="flex-1 min-h-0 px-4 pb-4 pt-2 flex flex-col gap-1 overflow-auto"
         role="listbox"
         aria-label="Trace steps"
       >
@@ -287,7 +458,7 @@ function onSplitpanesResized({ panes }: SplitpanesResizedPayload) {
             >{{ selectedStep.snapshot.ariaSnapshot }}</pre>
           <div v-else class="text-sm opacity-50 p-4">No aria snapshot for this step</div>
         </template>
-        <div v-else class="mx-auto flex-none overflow-hidden" :style="scaledViewportStyle">
+        <div v-else class="relative mx-auto flex-none overflow-hidden" :style="scaledViewportStyle">
           <iframe
             ref="iframeEl"
             :key="iframeSandbox"
@@ -295,8 +466,82 @@ function onSplitpanesResized({ panes }: SplitpanesResizedPayload) {
             style="background: white; border: none; color-scheme: normal; transform-origin: 0 0"
             :style="{ transform: `scale(${zoomLevel})` }"
           />
+          <div
+            v-if="cursor.visible"
+            data-testid="trace-playback-cursor"
+            class="trace-cursor"
+            :style="{
+              transform: `translate(${cursor.x * zoomLevel}px, ${cursor.y * zoomLevel}px)`,
+              transitionDuration: `${cursor.duration}ms`,
+            }"
+          >
+            <span v-if="cursor.pressId" :key="cursor.pressId" class="trace-cursor-ripple" />
+            <svg
+              :key="cursor.pressId"
+              class="trace-cursor-pointer"
+              :class="{ 'trace-cursor-press': cursor.pressId }"
+              width="24"
+              height="24"
+              viewBox="0 0 24 24"
+            >
+              <path
+                d="M3 2 L3 19 L7.5 14.8 L10.4 21.3 L13.4 20 L10.6 13.6 L16.8 13.6 Z"
+                fill="white"
+                stroke="black"
+                stroke-width="1.5"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </div>
         </div>
       </div>
     </Pane>
   </Splitpanes>
 </template>
+
+<style scoped>
+.trace-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  pointer-events: none;
+  transition-property: transform;
+  transition-timing-function: cubic-bezier(0.2, 1, 0.2, 1);
+}
+.trace-cursor-pointer {
+  display: block;
+  margin: -2px 0 0 -3px;
+  transform-origin: 3px 2px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+.trace-cursor-press {
+  animation: trace-cursor-press 250ms ease-in-out;
+}
+.trace-cursor-ripple {
+  position: absolute;
+  top: -16px;
+  left: -16px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 2px solid #3b82f6;
+  background: rgba(59, 130, 246, 0.25);
+  animation: trace-cursor-ripple 500ms ease-out forwards;
+}
+@keyframes trace-cursor-press {
+  50% {
+    transform: scale(0.8);
+  }
+}
+@keyframes trace-cursor-ripple {
+  from {
+    transform: scale(0.3);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+</style>

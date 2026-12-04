@@ -329,3 +329,6 @@ export function useTraceSnapshotViewMode(getTrace: () => BrowserTraceData | unde
   )
   return { snapshotViewMode, hasAriaSnapshot, showAriaSnapshot }
 }
+
+export const TRACE_PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2, 4]
+export const tracePlaybackSpeed = useLocalStorage('vitest-ui_trace-playback-speed', 1)
