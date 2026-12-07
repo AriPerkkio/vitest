@@ -8,6 +8,8 @@ import type { TestProject } from '../project'
 import type { ResolveSnapshotPathHandlerContext } from '../types/config'
 import { fileURLToPath } from 'node:url'
 import { cleanUrl } from '@vitest/utils/helpers'
+import { normalize } from 'pathe'
+import { distDir } from '../../paths'
 import { isBuiltin, toBuiltin } from '../../utils/modules'
 import { normalizeResolvedIdToUrl } from '../environments/normalizeUrl'
 import { getStaticMocks, resolveStaticMocks } from '../environments/staticMocks'
@@ -31,6 +33,8 @@ interface MethodsOptions {
 // across environments would serve the wrong one. Per-environment keying also
 // drops the verdicts on a server restart, since environments are recreated.
 const warmExternals = new WeakMap<DevEnvironment, Record<string, FetchResult>>()
+
+const normalizedDistDir = normalize(distDir)
 
 export function createMethodsRPC(
   project: TestProject,
@@ -223,7 +227,13 @@ export function createMethodsRPC(
         const dynamicOnly = getDynamicOnlyIds(node)
         const children: Promise<void>[] = []
         for (const child of node.importedModules) {
-          if (child.id == null || skip.has(child.id) || dynamicOnly?.has(child.id)) {
+          if (
+            child.id == null ||
+            skip.has(child.id) ||
+            dynamicOnly?.has(child.id) ||
+            // the worker always imports Vitest itself natively
+            child.id.startsWith(normalizedDistDir)
+          ) {
             continue
           }
           skip.add(child.id)
